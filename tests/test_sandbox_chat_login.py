@@ -52,6 +52,7 @@ def test_sandbox_test_login_issues_http_only_cookie_for_loopback(monkeypatch) ->
     assert response.json() == {
         "account_id": "sandbox-checking-001",
         "expires_in": 1800,
+        "idle_timeout_seconds": 900,
     }
     assert "httponly" in response.headers["set-cookie"].lower()
     token = response.cookies[orchestrator_main.TEST_SESSION_COOKIE]
@@ -88,6 +89,27 @@ def test_sandbox_test_login_rejects_unconfigured_browser_origin(monkeypatch) -> 
     )
 
     assert response.status_code == 404
+
+
+def test_sandbox_test_login_accepts_configured_loopback_browser_origin(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SANDBOX_MODE", "true")
+    monkeypatch.setenv("LOCAL_TEST_AUTH_ENABLED", "true")
+    monkeypatch.setenv("JWT_SECRET", "test-secret-key-with-at-least-32-bytes")
+    monkeypatch.setenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    )
+    client = TestClient(orchestrator_main.app, client=("127.0.0.1", 50000))
+
+    response = client.post(
+        "/sandbox/test-login",
+        headers={"origin": "http://127.0.0.1:5173"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["account_id"] == "sandbox-checking-001"
 
 
 def test_websocket_accepts_local_sandbox_cookie(monkeypatch) -> None:

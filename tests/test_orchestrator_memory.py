@@ -76,36 +76,9 @@ def test_input_sanitizer_redacts_credentials_before_model_use(monkeypatch):
     assert "sensitive-token-value" not in structured
 
 
-def test_expiration_wipes_financial_values_but_preserves_turns_and_entities(
-    monkeypatch,
-):
+def test_expired_content_redacts_financial_values_in_audit_traces(monkeypatch):
     monkeypatch.setattr(memory, "anonymize_message", lambda content: content)
-    messages = [
-        HumanMessage(
-            content=(
-                "Transfer $125.00 from Checking account to Savings account; "
-                "another transfer $20 from account 12345678 to 87654321; "
-                "account_id: checking-123"
-            )
-        ),
-        AIMessage(content="Your available balance is USD 500.00."),
-        AIMessage(
-            content="Earlier balance check for Checking account: USD 1,500.00."
-        ),
-    ]
 
-    expired = memory._expired_messages(messages)
-
-    assert len(expired) == 3
-    assert "Checking account" in expired[0].content
-    assert "Savings account" in expired[0].content
-    assert "125.00" not in expired[0].content
-    assert "12345678" not in expired[0].content
-    assert "87654321" not in expired[0].content
-    assert "checking-123" not in expired[0].content
-    assert "500.00" not in expired[1].content
-    assert "1,500.00" not in expired[2].content
-    assert "Checking account" in expired[2].content
     structured = memory._expired_content(
         '{"balance":"500.00","amount":"125.00",'
         '"source_account_id":"checking-123"}'
@@ -115,7 +88,7 @@ def test_expiration_wipes_financial_values_but_preserves_turns_and_entities(
     assert "checking-123" not in structured
 
 
-def test_expiration_rebuilds_checkpoint_with_scrubbed_history(monkeypatch):
+def test_expiration_deletes_all_checkpoint_history(monkeypatch):
     async def run() -> None:
         monkeypatch.setattr(memory, "anonymize_message", lambda content: content)
         checkpointer = InMemorySaver()
@@ -137,21 +110,16 @@ def test_expiration_rebuilds_checkpoint_with_scrubbed_history(monkeypatch):
         )
         store = memory.ConversationStore.__new__(memory.ConversationStore)
         store._checkpointer = checkpointer
-        store._history_graph = graph
 
-        await store._expire_sensitive_context(thread_id)
+        await store._clear_conversation_context(thread_id)
         restored = await graph.aget_state(config)
-        restored_messages = restored.values["messages"]
 
-        assert len(restored_messages) == 4
-        assert "125" not in restored_messages[0].content
-        assert "Checking" in restored_messages[0].content
-        assert "Can I use Checking again?" == restored_messages[2].content
+        assert restored.values.get("messages", []) == []
 
     asyncio.run(run())
 
 
-def test_conversation_store_expires_inactive_rows_and_scrubs_checkpoints(
+def test_conversation_store_expires_inactive_rows_and_clears_checkpoints(
     monkeypatch,
 ):
     class Cursor:
@@ -184,10 +152,10 @@ def test_conversation_store_expires_inactive_rows_and_scrubs_checkpoints(
         store._pool = pool
         expired_threads = []
 
-        async def expire_context(thread_id):
+        async def clear_context(thread_id):
             expired_threads.append(thread_id)
 
-        store._expire_sensitive_context = expire_context
+        store._clear_conversation_context = clear_context
 
         count = await store.expire_inactive_sessions()
 
@@ -205,7 +173,7 @@ def test_conversation_store_expires_inactive_rows_and_scrubs_checkpoints(
     asyncio.run(run())
 
 
-def test_resolving_expired_thread_scrubs_checkpoint_before_reactivating(
+def test_resolving_expired_thread_clears_context_before_reactivating(
     monkeypatch,
 ):
     class Cursor:
@@ -239,10 +207,10 @@ def test_resolving_expired_thread_scrubs_checkpoint_before_reactivating(
         store._pool = pool
         expired_threads = []
 
-        async def expire_context(expired_thread_id):
+        async def clear_context(expired_thread_id):
             expired_threads.append(expired_thread_id)
 
-        store._expire_sensitive_context = expire_context
+        store._clear_conversation_context = clear_context
         monkeypatch.setattr(memory, "_owner_key", lambda owner_id: "owner-key")
 
         resolved_thread_id = await store.resolve_thread("customer-123", thread_id)

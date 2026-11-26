@@ -16,6 +16,7 @@ from services.security.audit import append_decision_trace_event
 
 MAX_PERSISTED_MESSAGES = 20
 SESSION_INACTIVITY_MINUTES = 15
+SESSION_INACTIVITY_SECONDS = SESSION_INACTIVITY_MINUTES * 60
 EXPIRATION_BATCH_SIZE = 50
 _SECRET_VALUE_PATTERN = re.compile(
     r"\b(password|passcode|pin|otp|one[-_ ]time code|cvv|cvc|security[_ ]code|"
@@ -190,17 +191,6 @@ def record_decision_trace(
     )
 
 
-def _expired_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
-    expired = []
-    for message in safe_messages(messages):
-        content = _expired_content(message.content)
-        if isinstance(message, HumanMessage):
-            expired.append(HumanMessage(content=content, id=message.id))
-        elif isinstance(message, AIMessage):
-            expired.append(AIMessage(content=content, id=message.id))
-    return expired
-
-
 def _build_history_graph(checkpointer: AsyncPostgresSaver):
     def trim_history(state: MessagesState) -> dict:
         expired = state["messages"][:-MAX_PERSISTED_MESSAGES]
@@ -275,7 +265,7 @@ class ConversationStore:
                 if row is None or not hmac.compare_digest(row[0], owner_key):
                     raise ConversationNotFound
                 if row[1] is not None or row[2]:
-                    await self._expire_sensitive_context(requested_thread_id)
+                    await self._clear_conversation_context(requested_thread_id)
                 await connection.execute(
                     "UPDATE chat_conversations SET last_activity_at = now(), "
                     "expired_at = NULL WHERE thread_id = %s",
@@ -320,7 +310,7 @@ class ConversationStore:
                 )
                 rows = await cursor.fetchall()
                 for (thread_id,) in rows:
-                    await self._expire_sensitive_context(thread_id)
+                    await self._clear_conversation_context(thread_id)
                     await connection.execute(
                         "UPDATE chat_conversations SET expired_at = now() "
                         "WHERE thread_id = %s",
@@ -329,10 +319,5 @@ class ConversationStore:
                     expired_count += 1
         return expired_count
 
-    async def _expire_sensitive_context(self, thread_id: UUID) -> None:
-        config = {"configurable": {"thread_id": str(thread_id)}}
-        snapshot = await self._history_graph.aget_state(config)
-        messages = _expired_messages(snapshot.values.get("messages", []))
+    async def _clear_conversation_context(self, thread_id: UUID) -> None:
         await self._checkpointer.adelete_thread(str(thread_id))
-        if messages:
-            await self._history_graph.ainvoke({"messages": messages}, config)

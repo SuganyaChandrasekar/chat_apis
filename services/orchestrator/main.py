@@ -65,6 +65,7 @@ from services.orchestrator.guardrails import (
 from services.orchestrator.memory import (
     ConversationNotFound,
     ConversationStore,
+    SESSION_INACTIVITY_SECONDS,
     record_decision_trace,
     sanitize_content,
 )
@@ -319,7 +320,11 @@ async def sandbox_test_login(request: Request, response: Response) -> dict[str, 
         path="/",
     )
     response.headers["Cache-Control"] = "no-store"
-    return {"account_id": TEST_ACCOUNT_ID, "expires_in": TEST_SESSION_TTL_SECONDS}
+    return {
+        "account_id": TEST_ACCOUNT_ID,
+        "expires_in": TEST_SESSION_TTL_SECONDS,
+        "idle_timeout_seconds": SESSION_INACTIVITY_SECONDS,
+    }
 
 
 @app.post("/sandbox/test-logout", tags=["sandbox"])
