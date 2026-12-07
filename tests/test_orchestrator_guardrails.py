@@ -1,5 +1,6 @@
 import asyncio
 import json
+from decimal import Decimal
 from types import SimpleNamespace
 
 import httpx
@@ -128,6 +129,25 @@ async def _allow_advice_boundary(*args, **kwargs):
         "reason": "No regulated advice request.",
         "refusal_message": guardrails.REFUSAL_MESSAGE,
     }
+
+
+def _prepare_downstream_failure_stream(monkeypatch, intent, **entities):
+    async def passthrough_check(
+        rails, content, user_id, request_path="/chat", context=()
+    ):
+        return content
+
+    monkeypatch.setattr(
+        orchestrator_main,
+        "_classify_chat_intent",
+        _intent_classifier(intent, **entities),
+    )
+    monkeypatch.setattr(
+        orchestrator_main, "check_advice_boundary", _allow_advice_boundary
+    )
+    monkeypatch.setattr(orchestrator_main, "sanitize_content", lambda content: content)
+    monkeypatch.setattr(orchestrator_main, "check_input", passthrough_check)
+    monkeypatch.setattr(orchestrator_main, "check_output", passthrough_check)
 
 
 def test_input_rail_returns_masked_content_and_audits_metadata(monkeypatch):
@@ -1365,7 +1385,7 @@ def test_transfer_recall_followup_reaches_agent_with_conversation_context(monkey
     ]
 
 
-def test_transfer_history_failure_falls_back_to_conversation_context(monkeypatch):
+def test_transfer_history_reports_when_transfer_service_is_unavailable(monkeypatch):
     monkeypatch.setattr(
         orchestrator_main,
         "_classify_chat_intent",
@@ -1375,16 +1395,6 @@ def test_transfer_history_failure_falls_back_to_conversation_context(monkeypatch
         orchestrator_main, "check_advice_boundary", _allow_advice_boundary
     )
     monkeypatch.setenv("TRANSFER_SERVICE_URL", "http://transfer.test")
-    prior_messages = [
-        orchestrator_main.AIMessage(
-            content=(
-                "Transfer details: 10.00 USD from Checking account to "
-                "Savings account. Status: PENDING_CONFIRMATION."
-            )
-        )
-    ]
-    captured_state = {}
-
     async def passthrough_check(
         rails, content, user_id, request_path="/chat", context=()
     ):
@@ -1403,17 +1413,6 @@ def test_transfer_history_failure_falls_back_to_conversation_context(monkeypatch
         async def get(self, url, headers):
             raise httpx.ConnectError("transfer service unavailable")
 
-    async def fake_stream_agent_events(graph, state):
-        captured_state.update(state)
-        yield {
-            "type": "content",
-            "content": (
-                "The conversation shows a 10.00 USD transfer from Checking "
-                "to Savings, pending confirmation."
-            ),
-        }
-        yield {"type": "completion"}
-
     monkeypatch.setattr(orchestrator_main, "sanitize_content", lambda content: content)
     monkeypatch.setattr(orchestrator_main, "check_input", passthrough_check)
     monkeypatch.setattr(orchestrator_main, "check_output", passthrough_check)
@@ -1421,10 +1420,9 @@ def test_transfer_history_failure_falls_back_to_conversation_context(monkeypatch
         orchestrator_main.httpx, "AsyncClient", FailedTransferClient
     )
     monkeypatch.setattr(
-        orchestrator_main, "build_agent_graph", lambda token, account_id: object()
-    )
-    monkeypatch.setattr(
-        orchestrator_main, "stream_agent_events", fake_stream_agent_events
+        orchestrator_main,
+        "build_agent_graph",
+        lambda *args: pytest.fail("A failed transfer lookup must not reach the agent"),
     )
 
     async def collect_events():
@@ -1435,7 +1433,113 @@ def test_transfer_history_failure_falls_back_to_conversation_context(monkeypatch
                 "account-123",
                 "To which account did I make the transfer?",
                 guardrails=object(),
-                prior_messages=prior_messages,
+            )
+        ]
+
+    events = asyncio.run(collect_events())
+
+    assert events == [
+        {
+            "type": "error",
+            "content": (
+                "I can't verify your latest transfer right now because the "
+                "transfer service is temporarily unavailable. Please try again later."
+            ),
+        },
+        {"type": "completion"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("intent", "entities"),
+    [
+        ("balance_check", {}),
+        (
+            "balance_sufficiency",
+            {"amount": Decimal("100.00"), "account_hint": "checking"},
+        ),
+    ],
+)
+def test_balance_intents_return_fallback_when_balance_service_times_out(
+    monkeypatch, intent, entities
+):
+    _prepare_downstream_failure_stream(monkeypatch, intent, **entities)
+
+    class TimedOutBalanceClient:
+        def __init__(self, timeout):
+            assert timeout == 5.0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers):
+            raise httpx.ReadTimeout("balance service timed out")
+
+    monkeypatch.setattr(
+        orchestrator_main.httpx, "AsyncClient", TimedOutBalanceClient
+    )
+
+    async def collect_events():
+        return [
+            event
+            async for event in orchestrator_main._stream_response(
+                "token", "account-123", "Check my balance", guardrails=object()
+            )
+        ]
+
+    events = asyncio.run(collect_events())
+
+    assert events == [
+        {
+            "type": "error",
+            "content": "Your balance is temporarily unavailable. Please try again later.",
+        },
+        {"type": "completion"},
+    ]
+
+
+def test_transfer_history_reports_partial_success_when_balance_service_times_out(
+    monkeypatch,
+):
+    _prepare_downstream_failure_stream(monkeypatch, "transfer_history")
+    monkeypatch.setenv("TRANSFER_SERVICE_URL", "http://transfer.test")
+    monkeypatch.setenv("BALANCE_SERVICE_URL", "http://balance.test")
+
+    class PartialFailureClient:
+        def __init__(self, timeout):
+            assert timeout == 5.0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers):
+            if url == "http://transfer.test/transfers/latest":
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", url),
+                    json={
+                        "source_account_id": "checking-001",
+                        "destination_account_id": "savings-001",
+                    },
+                )
+            raise httpx.ReadTimeout("balance service timed out")
+
+    monkeypatch.setattr(orchestrator_main.httpx, "AsyncClient", PartialFailureClient)
+
+    async def collect_events():
+        return [
+            event
+            async for event in orchestrator_main._stream_response(
+                "token",
+                "account-123",
+                "Where did my latest transfer go?",
+                guardrails=object(),
             )
         ]
 
@@ -1445,18 +1549,13 @@ def test_transfer_history_failure_falls_back_to_conversation_context(monkeypatch
         {
             "type": "content",
             "content": (
-                "The conversation shows a 10.00 USD transfer from Checking "
-                "to Savings, pending confirmation."
+                "I found a completed transfer, but your linked account "
+                "information is temporarily unavailable, so I can't identify "
+                "the accounts involved. Please try again later."
             ),
         },
         {"type": "completion"},
     ]
-    assert captured_state["account_id"] == "account-123"
-    assert captured_state["intent"] == "transfer_history"
-    assert captured_state["messages"][-2].content == prior_messages[0].content
-    assert captured_state["messages"][-1].content == (
-        "To which account did I make the transfer?"
-    )
 
 
 def test_transfer_event_details_are_saved_for_followup_context(monkeypatch):

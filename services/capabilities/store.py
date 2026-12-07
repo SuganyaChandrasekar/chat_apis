@@ -119,11 +119,20 @@ def _database_url() -> str:
 
 @lru_cache(maxsize=1)
 def _engine():
+    database_url = _database_url()
+    connect_args = {}
+    if database_url.startswith("postgresql"):
+        connect_args = {
+            "connect_timeout": 5,
+            "options": "-c statement_timeout=5000",
+        }
     return create_engine(
-        _database_url(),
+        database_url,
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=5,
+        pool_timeout=5,
+        connect_args=connect_args,
     )
 
 

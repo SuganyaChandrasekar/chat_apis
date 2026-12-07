@@ -1,7 +1,9 @@
+import asyncio
 import importlib.util
 from pathlib import Path
 
 import pytest
+from langchain_core.messages import AIMessageChunk
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine
@@ -143,3 +145,57 @@ def test_seed_migration_registers_existing_tools_as_production(
         "get_recent_transactions",
     }
     engine.dispose()
+
+
+def test_registry_outage_disables_only_tool_dependent_intents(monkeypatch) -> None:
+    def unavailable_registry(*, cohort):
+        raise capability_store.CapabilityStoreUnavailable
+
+    monkeypatch.setattr(agent, "list_routable_capabilities", unavailable_registry)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    model_calls = []
+
+    class FakeModel:
+        def bind_tools(self, tools):
+            assert tools == []
+            return self
+
+        async def astream(self, messages):
+            model_calls.append(messages)
+            yield AIMessageChunk(content="A general banking explanation.")
+
+    monkeypatch.setattr(
+        "langchain_google_genai.ChatGoogleGenerativeAI",
+        lambda **kwargs: FakeModel(),
+    )
+    graph = agent.build_agent_graph("validated-token", "customer-123")
+
+    faq_state = agent.initial_chat_state("What is overdraft?", "customer-123")
+    faq_state["intent"] = "public_faq"
+    faq_result = asyncio.run(graph.ainvoke(faq_state))
+
+    assert faq_result["messages"][-1].content == "A general banking explanation."
+
+    unavailable_responses = {
+        "balance_check": (
+            "Balance information is temporarily unavailable. Please try again later."
+        ),
+        "transfer_request": (
+            "Transfer preparation is temporarily unavailable because account "
+            "information could not be loaded. Please try again later."
+        ),
+        "transaction_history": (
+            "Transaction information is temporarily unavailable. Please try again later."
+        ),
+    }
+    for intent, expected_response in unavailable_responses.items():
+        state = agent.initial_chat_state("Run the requested operation", "customer-123")
+        state["intent"] = intent
+        if intent == "transfer_request":
+            state["transfer_source_hint"] = "checking"
+            state["transfer_destination_hint"] = "savings"
+            state["transfer_amount"] = 10
+        result = asyncio.run(graph.ainvoke(state))
+        assert result["messages"][-1].content == expected_response
+
+    assert len(model_calls) == 1

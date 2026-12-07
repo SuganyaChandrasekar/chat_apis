@@ -37,12 +37,34 @@ from services.authorization import (
     record_authorization_decision,
 )
 from services.capabilities.contracts import CapabilityManifest
-from services.capabilities.store import list_routable_capabilities
+from services.capabilities.store import (
+    CapabilityStoreUnavailable,
+    list_routable_capabilities,
+)
 
 logger = logging.getLogger("uvicorn.error")
 
 MAX_CONVERSATION_MESSAGES = 20
 CapabilityEntrypoint = TypeVar("CapabilityEntrypoint", bound=Callable[..., Any])
+_CAPABILITY_UNAVAILABLE_RESPONSES = {
+    "balance_check": (
+        "Balance information is temporarily unavailable. Please try again later."
+    ),
+    "transfer_request": (
+        "Transfer preparation is temporarily unavailable because account "
+        "information could not be loaded. Please try again later."
+    ),
+    "transaction_history": (
+        "Transaction information is temporarily unavailable. Please try again later."
+    ),
+}
+_TOOL_UNAVAILABLE_RESPONSES = {
+    "check_balance": _CAPABILITY_UNAVAILABLE_RESPONSES["balance_check"],
+    "prepare_transfer": _CAPABILITY_UNAVAILABLE_RESPONSES["transfer_request"],
+    "get_recent_transactions": _CAPABILITY_UNAVAILABLE_RESPONSES[
+        "transaction_history"
+    ],
+}
 
 
 class BalanceFinancialPayload(BaseModel):
@@ -98,6 +120,9 @@ class ChatState(MessagesState):
     transaction_date_hint: str | None
     transaction_merchant_hint: str | None
     fraud_card_hint: str | None
+    transfer_amount: Decimal | None
+    transfer_source_hint: str | None
+    transfer_destination_hint: str | None
     authorization_scope: str
     consent_state: str
     sca_state: str
@@ -248,8 +273,17 @@ async def check_balance(access_token: str, account_id: str) -> str:
                     "currency": balance["currency"],
                 }
             )
-    except (httpx.RequestError, httpx.HTTPStatusError, KeyError, TypeError, ValueError):
-        return "Balance information is currently unavailable."
+    except (
+        httpx.RequestError,
+        httpx.HTTPStatusError,
+        TimeoutError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return (
+            "Balance information is temporarily unavailable. Please try again later."
+        )
 
 
 @capability_entrypoint("transfer:prepare")
@@ -295,9 +329,21 @@ async def prepare_transfer(
             or not isinstance(account.get("label"), str)
             for account in accounts
         ):
-            return "Linked account information is currently unavailable."
-    except (httpx.RequestError, httpx.HTTPStatusError, ValueError, TypeError):
-        return "Linked account information is currently unavailable."
+            return (
+                "Linked account information is temporarily unavailable. "
+                "Please try again later."
+            )
+    except (
+        httpx.RequestError,
+        httpx.HTTPStatusError,
+        TimeoutError,
+        ValueError,
+        TypeError,
+    ):
+        return (
+            "Linked account information is temporarily unavailable. "
+            "Please try again later."
+        )
 
     source = _resolve_linked_account(source_account, accounts)
     if source is None:
@@ -328,9 +374,22 @@ async def prepare_transfer(
                 or not available_balance.is_finite()
                 or available_balance < 0
             ):
-                return "Source account balance is currently unavailable."
-    except (httpx.RequestError, httpx.HTTPStatusError, ValueError, TypeError, KeyError):
-        return "Source account balance is currently unavailable."
+                return (
+                    "Source account balance is temporarily unavailable. "
+                    "Please try again later."
+                )
+    except (
+        httpx.RequestError,
+        httpx.HTTPStatusError,
+        TimeoutError,
+        ValueError,
+        TypeError,
+        KeyError,
+    ):
+        return (
+            "Source account balance is temporarily unavailable. "
+            "Please try again later."
+        )
 
     if transfer_amount > available_balance:
         return json.dumps(
@@ -441,17 +500,29 @@ async def get_recent_transactions(
                 account_id=selected["account_id"],
                 transactions=response.json(),
             )
-    except (httpx.RequestError, httpx.HTTPStatusError):
-        return "Transaction information is currently unavailable."
+    except (httpx.RequestError, httpx.HTTPStatusError, TimeoutError):
+        return (
+            "Transaction information is temporarily unavailable. "
+            "Please try again later."
+        )
     except (ValueError, TypeError, ValidationError):
-        return "Transaction information is currently unavailable."
+        return (
+            "Transaction information is temporarily unavailable. "
+            "Please try again later."
+        )
 
     return payload.model_dump_json()
 
 
 def build_agent_tools(access_token: str, account_id: str) -> list[StructuredTool]:
     tools = []
-    for record in list_routable_capabilities(cohort="general"):
+    try:
+        records = list_routable_capabilities(cohort="general")
+    except CapabilityStoreUnavailable:
+        logger.warning("Capability registry is unavailable; agent tools are disabled")
+        return tools
+
+    for record in records:
         manifest = CapabilityManifest.model_validate(record.manifest)
         module_name, separator, function_name = manifest.entrypoint.partition(":")
         if not separator or module_name != __name__:
@@ -506,6 +577,21 @@ def build_agent_graph(access_token: str, account_id: str):
         logger.info("Starting Gemini request with model %s", model_name)
         intent = state.get("intent")
         available_tools = tools_by_intent.get(intent, [])
+        transfer_needs_clarification = intent == "transfer_request" and (
+            not state.get("transfer_source_hint")
+            or not state.get("transfer_destination_hint")
+            or state.get("transfer_amount") is None
+        )
+        if (
+            not available_tools
+            and intent in _CAPABILITY_UNAVAILABLE_RESPONSES
+            and not transfer_needs_clarification
+        ):
+            return {
+                "messages": [
+                    AIMessage(content=_CAPABILITY_UNAVAILABLE_RESPONSES[intent])
+                ]
+            }
         model = ChatGoogleGenerativeAI(
             model=model_name,
             google_api_key=api_key,
@@ -705,7 +791,9 @@ def build_agent_graph(access_token: str, account_id: str):
                         },
                     )
                 except Exception:
-                    result = "Requested service is unavailable."
+                    result = _TOOL_UNAVAILABLE_RESPONSES.get(
+                        call["name"], "Requested service is unavailable."
+                    )
                     states[call_id] = "failed"
                     await _trace_node(
                         state,
@@ -814,6 +902,9 @@ def initial_chat_state(
         "transaction_date_hint": None,
         "transaction_merchant_hint": None,
         "fraud_card_hint": None,
+        "transfer_amount": None,
+        "transfer_source_hint": None,
+        "transfer_destination_hint": None,
         "authorization_scope": "chat:respond",
         "consent_state": "not_granted",
         "sca_state": "not_performed",
@@ -952,6 +1043,7 @@ async def stream_agent_events(graph, state: ChatState):
     transfer_events = []
     transfer_error_events = []
     transaction_results = []
+    capability_fallbacks = []
     requires_atomic_response = _requires_atomic_financial_response(state)
 
     async for chunk, _metadata in graph.astream(state, stream_mode="messages"):
@@ -963,6 +1055,14 @@ async def stream_agent_events(graph, state: ChatState):
                 else:
                     yield {"type": "content", "content": text}
         elif isinstance(chunk, ToolMessage):
+            tool_result = str(chunk.content).strip()
+            if (
+                chunk.name in _TOOL_UNAVAILABLE_RESPONSES
+                and "temporarily unavailable" in tool_result.casefold()
+            ):
+                capability_fallbacks.append(
+                    {"type": "error", "content": tool_result}
+                )
             transaction_result = _format_recent_transactions(chunk)
             if transaction_result is not None:
                 transaction_results.append(transaction_result)
@@ -978,6 +1078,9 @@ async def stream_agent_events(graph, state: ChatState):
 
     if financial_events:
         for event in financial_events:
+            yield event
+    elif capability_fallbacks:
+        for event in capability_fallbacks:
             yield event
     elif transfer_error_events:
         for event in transfer_error_events:

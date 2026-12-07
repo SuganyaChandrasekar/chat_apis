@@ -1,5 +1,6 @@
 import asyncio
 
+import httpx
 from langchain_core.messages import AIMessage
 
 from services.authentication import create_access_token
@@ -151,6 +152,120 @@ def test_fraud_report_freezes_all_active_cards_without_confirmation(
     assert calls[1][0] == "http://fraud.test/fraud/cases"
     assert calls[1][1]["Authorization"] == "Bearer customer-token"
     assert calls[1][1]["Idempotency-Key"] == "stable-key"
+
+
+def test_fraud_report_opens_case_when_cards_service_times_out(monkeypatch) -> None:
+    calls = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "case_id": "FRD-2026-1234ABCD",
+                "user_id": "sandbox-checking-001",
+                "status": "OPEN",
+                "frozen_card_ids": [],
+            }
+
+    class PartialFailureClient:
+        def __init__(self, timeout):
+            assert timeout == 5.0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers, json):
+            calls.append(url)
+            if url.endswith("/sandbox/fraud/freeze"):
+                raise httpx.ReadTimeout("cards service timed out")
+            return FakeResponse()
+
+    monkeypatch.setenv("SANDBOX_MODE", "true")
+    monkeypatch.setenv("CARDS_SERVICE_URL", "http://cards.test")
+    monkeypatch.setenv("FRAUD_SERVICE_URL", "http://fraud.test")
+    monkeypatch.setitem(
+        fraud.SANDBOX_CARD_OWNER_BY_ACCOUNT_ID,
+        "sandbox-checking-001",
+        "usr_sandbox_01",
+    )
+    monkeypatch.setattr(fraud, "create_access_token", lambda subject, ttl_seconds: "card-token")
+    monkeypatch.setattr(fraud.httpx, "AsyncClient", PartialFailureClient)
+
+    reply = asyncio.run(
+        fraud.report_sandbox_fraud(
+            access_token="customer-token",
+            account_id="sandbox-checking-001",
+            reason="Someone stole my money",
+            card_hint=None,
+        )
+    )
+
+    assert calls == [
+        "http://cards.test/sandbox/fraud/freeze",
+        "http://fraud.test/fraud/cases",
+    ]
+    assert "FRD-2026-1234ABCD" in reply
+    assert "opened Fraud Case" in reply
+    assert "couldn't confirm that a card was frozen" in reply
+
+
+def test_fraud_report_reports_frozen_cards_when_fraud_service_times_out(
+    monkeypatch,
+) -> None:
+    class FreezeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "frozen_card_ids": ["card_debit_4321"],
+                "newly_frozen_card_ids": ["card_debit_4321"],
+                "already_frozen_card_ids": [],
+            }
+
+    class PartialFailureClient:
+        def __init__(self, timeout):
+            assert timeout == 5.0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers, json):
+            if url.endswith("/sandbox/fraud/freeze"):
+                return FreezeResponse()
+            raise httpx.ReadTimeout("fraud service timed out")
+
+    monkeypatch.setenv("SANDBOX_MODE", "true")
+    monkeypatch.setenv("CARDS_SERVICE_URL", "http://cards.test")
+    monkeypatch.setenv("FRAUD_SERVICE_URL", "http://fraud.test")
+    monkeypatch.setitem(
+        fraud.SANDBOX_CARD_OWNER_BY_ACCOUNT_ID,
+        "sandbox-checking-001",
+        "usr_sandbox_01",
+    )
+    monkeypatch.setattr(fraud, "create_access_token", lambda subject, ttl_seconds: "card-token")
+    monkeypatch.setattr(fraud.httpx, "AsyncClient", PartialFailureClient)
+
+    reply = asyncio.run(
+        fraud.report_sandbox_fraud(
+            access_token="customer-token",
+            account_id="sandbox-checking-001",
+            reason="Someone stole my money",
+            card_hint=None,
+        )
+    )
+
+    assert "couldn't finish opening a fraud case" in reply
+    assert "Your card(s) are frozen." in reply
+    assert "Contact our 24/7 emergency fraud hotline" in reply
 
 
 def test_fraud_report_says_cards_were_already_frozen(monkeypatch) -> None:

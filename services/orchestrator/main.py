@@ -364,9 +364,12 @@ async def list_sandbox_cards(
                 f"{cards_service_url}/sandbox/cards",
                 headers={"Authorization": f"Bearer {service_token}"},
             )
-    except httpx.RequestError:
+    except (httpx.RequestError, TimeoutError):
         raise HTTPException(
-            status_code=503, detail="Cards service is unavailable"
+            status_code=503,
+            detail=(
+                "Cards service is temporarily unavailable. Please try again later."
+            ),
         ) from None
     try:
         payload = response.json()
@@ -410,9 +413,12 @@ async def freeze_sandbox_card(
                 headers={"Authorization": f"Bearer {service_token}"},
                 json=freeze_request.model_dump(),
             )
-    except httpx.RequestError:
+    except (httpx.RequestError, TimeoutError):
         raise HTTPException(
-            status_code=503, detail="Cards service is unavailable"
+            status_code=503,
+            detail=(
+                "Cards service is temporarily unavailable. Please try again later."
+            ),
         ) from None
     try:
         payload = response.json()
@@ -421,6 +427,17 @@ async def freeze_sandbox_card(
             status_code=502, detail="Invalid response from cards service"
         ) from None
     if response.status_code >= 500:
+        if (
+            isinstance(payload, dict)
+            and payload.get("detail") == "MFA service is unavailable"
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Strong verification is temporarily unavailable. "
+                    "Your card was not changed; please try again later."
+                ),
+            )
         raise HTTPException(status_code=503, detail="Cards service is unavailable")
     return JSONResponse(
         status_code=response.status_code,
@@ -502,13 +519,33 @@ async def forward_sandbox_transfer(
                 },
                 json=transfer.model_dump(mode="json"),
             )
-    except httpx.RequestError:
-        raise HTTPException(status_code=503, detail="Transfer service is unavailable") from None
+    except (httpx.RequestError, TimeoutError):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The transfer service is temporarily unavailable. "
+                "The transfer could not be confirmed as completed; check transfer "
+                "history before retrying."
+            ),
+        ) from None
 
     try:
         content = response.json()
     except ValueError:
         raise HTTPException(status_code=502, detail="Invalid response from transfer service") from None
+    if (
+        response.status_code >= 500
+        and isinstance(content, dict)
+        and content.get("detail") == "MFA service is unavailable"
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The MFA service is temporarily unavailable, so verification "
+                "could not be completed. Your transfer was not completed. "
+                "Please try again later."
+            ),
+        )
     return JSONResponse(status_code=response.status_code, content=content)
 
 
@@ -1219,6 +1256,23 @@ async def _stream_response(
         for message in (prior_messages or [])
     )
 
+    if (
+        intent.intent == "transfer_request"
+        and intent.amount is None
+        and not intent.source_account_hint
+        and not intent.destination_account_hint
+    ):
+        yield await _checked_output_event(
+            guardrails,
+            "Please specify both the source and recipient accounts. "
+            "For example: 'Transfer $10 from Checking account to Savings account.'",
+            account_id,
+            request_path,
+            context=guardrail_turn_context,
+        )
+        yield {"type": "completion"}
+        return
+
     if intent.intent == "balance_history" and not has_expired_financial_context:
         if (
             intent.prior_balance_account
@@ -1338,15 +1392,19 @@ async def _stream_response(
                 request_path,
                 context=guardrail_turn_context,
             )
-        except (httpx.RequestError, httpx.HTTPStatusError):
+        except (httpx.RequestError, httpx.HTTPStatusError, TimeoutError):
             yield {
                 "type": "error",
-                "content": "Account information is currently unavailable.",
+                "content": (
+                    "Your balance is temporarily unavailable. Please try again later."
+                ),
             }
         except (ValidationError, ValueError, TypeError, KeyError):
             yield {
                 "type": "error",
-                "content": "Account information is currently unavailable.",
+                "content": (
+                    "Your balance is temporarily unavailable. Please try again later."
+                ),
             }
         yield {"type": "completion"}
         return
@@ -1365,95 +1423,132 @@ async def _stream_response(
 
     if intent.intent == "transfer_history":
         transfer_url = os.getenv("TRANSFER_SERVICE_URL", "http://localhost:8002")
+        transfer_not_found = False
+        latest_transfer: LatestTransferPayload | None = None
+        answer: str | None = None
         try:
-            answer = None
             async with httpx.AsyncClient(timeout=5.0) as client:
                 response = await client.get(
                     f"{transfer_url.rstrip('/')}/transfers/latest",
                     headers={"Authorization": f"Bearer {token}"},
                 )
                 if response.status_code == 404:
+                    transfer_not_found = True
                     if prior_messages:
                         logger.info(
                             "No transfer record found; checking conversation context"
                         )
                     else:
-                        answer = (
-                            "I couldn't find a completed transfer for your account."
-                        )
+                        answer = "I couldn't find a completed transfer for your account."
                 else:
                     response.raise_for_status()
                     latest_transfer = LatestTransferPayload.model_validate(
                         response.json()
                     )
-                    balance_url = os.getenv(
-                        "BALANCE_SERVICE_URL", "http://localhost:8001"
-                    )
+        except (
+            httpx.RequestError,
+            httpx.HTTPStatusError,
+            TimeoutError,
+            ValidationError,
+            ValueError,
+            TypeError,
+        ) as error:
+            logger.warning(
+                "Transfer history lookup failed (%s)",
+                type(error).__name__,
+            )
+            yield {
+                "type": "error",
+                "content": (
+                    "I can't verify your latest transfer right now because the "
+                    "transfer service is temporarily unavailable. Please try again later."
+                ),
+            }
+            yield {"type": "completion"}
+            return
+
+        if transfer_not_found and prior_messages:
+            pass
+        elif answer is not None:
+            yield await _checked_output_event(
+                guardrails,
+                answer,
+                account_id,
+                request_path,
+                context=guardrail_turn_context,
+            )
+            yield {"type": "completion"}
+            return
+        elif latest_transfer is None:
+            yield {
+                "type": "error",
+                "content": (
+                    "I can't verify your latest transfer right now. "
+                    "Please try again later."
+                ),
+            }
+            yield {"type": "completion"}
+            return
+        else:
+            balance_url = os.getenv("BALANCE_SERVICE_URL", "http://localhost:8001")
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
                     accounts_response = await client.get(
                         f"{balance_url.rstrip('/')}/sandbox/accounts",
                         headers={"Authorization": f"Bearer {token}"},
                     )
                     accounts_response.raise_for_status()
                     accounts = accounts_response.json()
-                    if not isinstance(accounts, list):
-                        raise ValueError("Invalid authorized account response")
-                    account_labels = {
-                        account["account_id"]: account["label"]
-                        for account in accounts
-                        if isinstance(account, dict)
-                        and isinstance(account.get("account_id"), str)
-                        and isinstance(account.get("label"), str)
-                    }
-                    source_label = account_labels.get(
-                        latest_transfer.source_account_id
-                    )
-                    destination_label = account_labels.get(
-                        latest_transfer.destination_account_id
-                    )
-                    if source_label is None or destination_label is None:
-                        raise ValueError(
-                            "Transfer account is not in the authorized account list"
-                        )
-                    source_label = source_label.removesuffix(" account")
-                    destination_label = destination_label.removesuffix(" account")
-                    answer = (
-                        f"Your transfer was completed from {source_label} to "
-                        f"{destination_label}."
-                    )
-            if answer is not None:
-                yield await _checked_output_event(
-                    guardrails,
-                    answer,
-                    account_id,
-                    request_path,
-                    context=guardrail_turn_context,
+                if not isinstance(accounts, list):
+                    raise ValueError("Invalid authorized account response")
+                account_labels = {
+                    account["account_id"]: account["label"]
+                    for account in accounts
+                    if isinstance(account, dict)
+                    and isinstance(account.get("account_id"), str)
+                    and isinstance(account.get("label"), str)
+                }
+                source_label = account_labels.get(latest_transfer.source_account_id)
+                destination_label = account_labels.get(
+                    latest_transfer.destination_account_id
                 )
-                yield {"type": "completion"}
-                return
-        except (httpx.RequestError, httpx.HTTPStatusError) as error:
-            if not prior_messages:
-                yield {
-                    "type": "error",
-                    "content": "Transfer information is currently unavailable.",
-                }
-                yield {"type": "completion"}
-                return
-            logger.warning(
-                "Transfer history lookup failed; checking conversation context (%s)",
-                type(error).__name__,
+                if source_label is None or destination_label is None:
+                    raise ValueError(
+                        "Transfer account is not in the authorized account list"
+                    )
+            except (
+                httpx.RequestError,
+                httpx.HTTPStatusError,
+                TimeoutError,
+                ValidationError,
+                ValueError,
+                TypeError,
+            ) as error:
+                logger.warning(
+                    "Transfer was found but account labels are unavailable (%s)",
+                    type(error).__name__,
+                )
+                answer = (
+                    "I found a completed transfer, but your linked account "
+                    "information is temporarily unavailable, so I can't identify "
+                    "the accounts involved. Please try again later."
+                )
+            else:
+                source_label = source_label.removesuffix(" account")
+                destination_label = destination_label.removesuffix(" account")
+                answer = (
+                    f"Your transfer was completed from {source_label} to "
+                    f"{destination_label}."
+                )
+            yield await _checked_output_event(
+                guardrails,
+                answer,
+                account_id,
+                request_path,
+                context=guardrail_turn_context,
             )
-        except (ValidationError, ValueError, TypeError) as error:
-            if not prior_messages:
-                yield {
-                    "type": "error",
-                    "content": "Transfer information is currently unavailable.",
-                }
-                yield {"type": "completion"}
-                return
-            logger.warning(
-                "Transfer history response invalid; checking conversation context (%s)",
-                type(error).__name__,
-            )
+            yield {"type": "completion"}
+            return
     if (
         (
             intent.intent == "balance_check"
@@ -1581,53 +1676,31 @@ async def _stream_response(
                 payload["account_label"] = selected_account["label"]
                 yield {"type": "financial", "payload": payload}
         except httpx.HTTPStatusError as error:
-            endpoint = (
-                "balance"
-                if error.request.url.path.startswith("/sandbox/balances/")
-                else "account-list"
-            )
             logger.warning(
-                "Balance service %s request returned HTTP %s",
-                endpoint,
+                "Balance service request returned HTTP %s",
                 error.response.status_code,
             )
-            if (
-                account_choice is None
-                and not intent.all_accounts
-                and len(intent.account_hints) <= 1
-            ):
-                pass
-            else:
-                yield {
-                    "type": "error",
-                    "content": "Account information is currently unavailable.",
-                }
-                yield {"type": "completion"}
-                return
-        except httpx.RequestError as error:
-            endpoint = (
-                "balance"
-                if error.request.url.path.startswith("/sandbox/balances/")
-                else "account-list"
-            )
+            yield {
+                "type": "error",
+                "content": (
+                    "Your balance is temporarily unavailable. Please try again later."
+                ),
+            }
+            yield {"type": "completion"}
+            return
+        except (httpx.RequestError, TimeoutError) as error:
             logger.warning(
-                "Balance service %s request failed (%s)",
-                endpoint,
+                "Balance service request failed (%s)",
                 type(error).__name__,
             )
-            if (
-                account_choice is None
-                and not intent.all_accounts
-                and len(intent.account_hints) <= 1
-            ):
-                pass
-            else:
-                yield {
-                    "type": "error",
-                    "content": "Account information is currently unavailable.",
-                }
-                yield {"type": "completion"}
-                return
+            yield {
+                "type": "error",
+                "content": (
+                    "Your balance is temporarily unavailable. Please try again later."
+                ),
+            }
+            yield {"type": "completion"}
+            return
         except (ValidationError, ValueError, TypeError, KeyError) as error:
             logger.warning(
                 "Balance service response was invalid (%s)",
@@ -1635,7 +1708,9 @@ async def _stream_response(
             )
             yield {
                 "type": "error",
-                "content": "Account information is currently unavailable.",
+                "content": (
+                    "Your balance is temporarily unavailable. Please try again later."
+                ),
             }
             yield {"type": "completion"}
             return
@@ -1686,6 +1761,9 @@ async def _stream_response(
     state["transaction_date_hint"] = intent.date_hint
     state["transaction_merchant_hint"] = intent.merchant_hint
     state["fraud_card_hint"] = intent.card_hint
+    state["transfer_amount"] = intent.amount
+    state["transfer_source_hint"] = intent.source_account_hint
+    state["transfer_destination_hint"] = intent.destination_account_hint
     state["authorization_scope"] = scope
     state["consent_state"] = workflow_context.consent_state
     state["sca_state"] = workflow_context.sca_state

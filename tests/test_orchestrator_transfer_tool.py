@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import httpx
+from fastapi.testclient import TestClient
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -11,7 +12,7 @@ from langchain_core.messages import (
 )
 
 from services.authentication import create_access_token
-from services.orchestrator import agent
+from services.orchestrator import agent, main as orchestrator_main
 
 
 def test_gemini_receives_prior_conversation_messages(monkeypatch) -> None:
@@ -391,3 +392,190 @@ def test_prepare_transfer_asks_for_missing_entities() -> None:
 
     assert source_question == "Which linked account would you like to transfer from?"
     assert recipient_question == "Which linked account should receive the transfer?"
+
+
+def test_balance_backed_capabilities_return_specific_fallbacks_on_timeout(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("BALANCE_SERVICE_URL", "http://balance.test")
+
+    class TimedOutBalanceClient:
+        def __init__(self, timeout):
+            assert timeout == 5.0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers, **kwargs):
+            raise httpx.ReadTimeout("balance service timed out")
+
+    monkeypatch.setattr(agent.httpx, "AsyncClient", TimedOutBalanceClient)
+
+    async def run_capabilities():
+        return [
+            await agent.check_balance("token", "checking-001"),
+            await agent.prepare_transfer(
+                "token",
+                "checking-001",
+                source_account="checking",
+                recipient="savings",
+                amount="50.00",
+            ),
+            await agent.get_recent_transactions("token", "checking-001"),
+        ]
+
+    results = asyncio.run(run_capabilities())
+
+    assert results == [
+        "Balance information is temporarily unavailable. Please try again later.",
+        "Linked account information is temporarily unavailable. Please try again later.",
+        "Transaction information is temporarily unavailable. Please try again later.",
+    ]
+
+
+def test_agent_streams_capability_fallback_instead_of_model_guess() -> None:
+    fallback_cases = [
+        (
+            "check_balance",
+            "balance_check",
+            "Balance information is temporarily unavailable. Please try again later.",
+        ),
+        (
+            "prepare_transfer",
+            "transfer_request",
+            "Transfer preparation is temporarily unavailable. Please try again later.",
+        ),
+        (
+            "get_recent_transactions",
+            "transaction_history",
+            "Transaction information is temporarily unavailable. Please try again later.",
+        ),
+    ]
+
+    async def collect_events(graph, state):
+        return [event async for event in agent.stream_agent_events(graph, state)]
+
+    for tool_name, intent, tool_result in fallback_cases:
+        class FailedToolGraph:
+            async def astream(self, state, stream_mode):
+                yield AIMessageChunk(content="Here is an unsupported result."), {}
+                yield (
+                    ToolMessage(
+                        content=tool_result,
+                        name=tool_name,
+                        tool_call_id="failed-call",
+                    ),
+                    {},
+                )
+
+        state = agent.initial_chat_state("Run operation", "customer-123")
+        state["intent"] = intent
+        events = asyncio.run(collect_events(FailedToolGraph(), state))
+
+        assert events == [
+            {"type": "error", "content": tool_result},
+            {"type": "completion"},
+        ]
+
+
+def test_confirmed_transfer_returns_safe_fallback_when_transfer_service_times_out(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SANDBOX_MODE", "true")
+    monkeypatch.setenv("JWT_SECRET", "test-secret-key-with-at-least-32-bytes")
+    monkeypatch.setenv("TRANSFER_SERVICE_URL", "http://transfer.test")
+    token = create_access_token("sandbox-checking-001")
+
+    class TimedOutTransferClient:
+        def __init__(self, timeout):
+            assert timeout == 5.0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers, json):
+            raise httpx.ReadTimeout("transfer service timed out")
+
+    monkeypatch.setattr(
+        orchestrator_main.httpx, "AsyncClient", TimedOutTransferClient
+    )
+
+    response = TestClient(orchestrator_main.app).post(
+        "/transfer",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Idempotency-Key": "transfer-timeout",
+        },
+        json={
+            "source_account_id": "sandbox-checking-001",
+            "destination_account_id": "sandbox-savings-001",
+            "amount": "25.00",
+            "currency": "USD",
+            "confirmed": True,
+            "otp_code": None,
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "The transfer service is temporarily unavailable. The transfer could not "
+        "be confirmed as completed; check transfer history before retrying."
+    )
+
+
+def test_confirmed_transfer_reports_mfa_unavailability_from_transfer_service(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SANDBOX_MODE", "true")
+    monkeypatch.setenv("JWT_SECRET", "test-secret-key-with-at-least-32-bytes")
+    monkeypatch.setenv("TRANSFER_SERVICE_URL", "http://transfer.test")
+    token = create_access_token("sandbox-checking-001")
+
+    class FailedMfaTransferClient:
+        def __init__(self, timeout):
+            assert timeout == 5.0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers, json):
+            return httpx.Response(
+                503,
+                request=httpx.Request("POST", url),
+                json={"detail": "MFA service is unavailable"},
+            )
+
+    monkeypatch.setattr(
+        orchestrator_main.httpx, "AsyncClient", FailedMfaTransferClient
+    )
+
+    response = TestClient(orchestrator_main.app).post(
+        "/transfer",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Idempotency-Key": "transfer-mfa-outage",
+        },
+        json={
+            "source_account_id": "sandbox-checking-001",
+            "destination_account_id": "sandbox-savings-001",
+            "amount": "1500.00",
+            "currency": "USD",
+            "confirmed": True,
+            "otp_code": "123456",
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "The MFA service is temporarily unavailable, so verification could not "
+        "be completed. Your transfer was not completed. Please try again later."
+    )

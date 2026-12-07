@@ -121,6 +121,7 @@ async def report_sandbox_fraud(
         except (
             httpx.RequestError,
             httpx.HTTPStatusError,
+            TimeoutError,
             ValueError,
             TypeError,
             ValidationError,
@@ -153,6 +154,7 @@ async def report_sandbox_fraud(
     except (
         httpx.RequestError,
         httpx.HTTPStatusError,
+        TimeoutError,
         ValueError,
         TypeError,
         ValidationError,
